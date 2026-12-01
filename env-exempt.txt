@@ -1,0 +1,9 @@
+# env-exempt.txt -- variable names that count for NOTHING in the static-ref checks (scan-apps, classify, merge).
+# One name per line, case-insensitive; a trailing * means "every name with this prefix". '#' starts a comment.
+# These names say "redis" but neither select a binding nor hold an address, so they are not a hazard for the
+# rebind. REDIS_PORT is here on the assumption that the Valkey plan listens on the same port and protocol
+# as the Redis it replaces -- remove the line if a plan is TLS-only or on another port.
+REDIS_CACHETIME_IN_MIN
+REDIS_CACHE_ENABLED
+REDIS_CACHE_TTL
+REDIS_PORT

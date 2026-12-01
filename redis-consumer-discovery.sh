@@ -28,8 +28,8 @@ set -uo pipefail
 # orchestrator (on bastion):  <subcommand> <env> [output-dir] [--redis d] [--cell i]
 # worker (scp'd to a host, no <env>):  _worker-census | _worker-sweep
 SUB="${1:-}"; shift || true
-[ -z "$SUB" ] && { echo "usage: $(basename "$0") <subcommand> <env> [--path <dir>] [--redis <dep>] [--cell <group/idx>]"; exit 1; }
-ENV=""; OUT="."; REDIS_DEP=""; CELL_INSTANCE="diego-cell/0"; SELF=""; PATH_BASE=""
+[ -z "$SUB" ] && { echo "usage: $(basename "$0") <subcommand> <env> [--path <dir>] [--redis <dep>] [--cell <group/idx>] [scan-apps: --only-static]"; exit 1; }
+ENV=""; OUT="."; REDIS_DEP=""; CELL_INSTANCE="diego-cell/0"; SELF=""; PATH_BASE=""; ONLY_STATIC=""
 # Directory layout under the BASE path (--path, or a positional dir, else the current dir):
 #   <base>/backward/   -- run / reclassify / census / sweep / resolve / classify / report / ...
 #   <base>/forward/    -- scan-apps / list-redis / ghosts
@@ -46,9 +46,11 @@ case "$SUB" in
         --path)  PATH_BASE="${2:-}"; shift 2 ;;
         --redis) REDIS_DEP="${2:-}"; shift 2 ;;
         --cell)  CELL_INSTANCE="${2:-}"; shift 2 ;;
+        --only-static) ONLY_STATIC=1; shift ;;      # scan-apps: redo step 3 for the apps already in fwd_static.tsv only
         *) echo "ERROR: unknown arg '$1'"; exit 1 ;;
       esac
     done
+    [ -n "$ONLY_STATIC" ] && [ "$SUB" != scan-apps ] && { echo "ERROR: --only-static is a scan-apps option (got: $SUB)"; exit 1; }
     PATH_BASE="${PATH_BASE:-.}"
     mkdir -p "$PATH_BASE" 2>/dev/null || { echo "ERROR: cannot create path '$PATH_BASE'"; exit 1; }
     case "$SUB" in
@@ -60,6 +62,64 @@ case "$SUB" in
     SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
     ;;
 esac
+
+# ---- env-exempt: variable names that count for NOTHING in the static-ref checks (2026-11-30) ----
+# The client has apps with REDIS_CACHE_TTL / REDIS_CACHE_ENABLED / REDIS_CACHETIME_IN_MIN / REDIS_PORT -- names
+# that say "redis" but neither select a binding nor hold an address; they made every such app a hazard
+# (env-key, or env-var through the PORT suffix of the host pattern). env-exempt.txt next to this script
+# (override: RCD_ENV_EXEMPT=<file>): one name per line, '#' comments, CR-tolerant (written on Windows),
+# case-insensitive, an exact name or PREFIX*. Loaded once. _exempt_env / _exempt_man strip those variables
+# from the env JSON / the manifest text BEFORE any check (scan-apps step 3 and the backward classify both
+# call them -- one normalisation, two consumers), and merge strips them from the key: targets of an older
+# fwd_static.tsv. An exempt variable then counts as neither a name nor a value -- where it is a VARIABLE; the
+# name written elsewhere in a manifest (command: node app.js --port $REDIS_PORT) still matches the host pattern
+# and is reported, on purpose: that is a reference the scan cannot judge. No file = nothing exempt, said once
+# per command, never silently. The list is loaded for EVERY subcommand (fail-fast: a bad line stops a BOSH-side
+# step too, rather than a later merge quietly running without the list).
+EXEMPT_JSON='[]'; EXEMPT_N=0; EXEMPT_FILE=""; EXEMPT_DEFAULT=""
+load_exempt(){
+  [ -n "$SELF" ] || return 0
+  EXEMPT_DEFAULT="$(dirname "$SELF")/env-exempt.txt"
+  local f="${RCD_ENV_EXEMPT:-$EXEMPT_DEFAULT}" names bad
+  [ "$f" = none ] && { EXEMPT_DEFAULT="(RCD_ENV_EXEMPT=none)"; return 0; }   # explicit off, whatever file is beside the script
+  [ -n "${RCD_ENV_EXEMPT:-}" ] && [ ! -s "$f" ] && { echo "ERROR: RCD_ENV_EXEMPT=$f: no such file or empty (use RCD_ENV_EXEMPT=none to exempt nothing)" >&2; exit 1; }
+  [ -s "$f" ] || return 0
+  names=$(tr -d '\r' < "$f" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+  bad=$(printf '%s\n' "$names" | grep -n . | grep -vE '^[0-9]+:[A-Za-z0-9_.-]+\*?$' | head -3 | paste -sd' ' -)
+  [ -z "$bad" ] || { echo "ERROR: $f: one variable name per line (letters, digits, _ . -; a trailing * for a prefix) -- bad (line:text): $bad" >&2; exit 1; }
+  EXEMPT_JSON=$(printf '%s\n' "$names" | grep . | tr 'A-Z' 'a-z' | LC_ALL=C sort -u | jq -R . | jq -sc .)
+  EXEMPT_N=$(printf '%s' "$EXEMPT_JSON" | jq 'length')
+  if [ "$EXEMPT_N" = 0 ]; then EXEMPT_DEFAULT="$f"; else EXEMPT_FILE="$f"; fi   # comments-only file: "no names", named
+}
+load_exempt
+# jq: is this (lower-cased) name exempt? exact match, or PREFIX* -> startswith
+EXEMPT_JQ='def exempt: ascii_downcase as $k | any($ex[]; . as $p | if endswith("*") then ($k|startswith($p[:-1])) else $k==$p end);'
+# exempt_note <command>: say once what is exempt (or that nothing is) and leave the list next to the artifacts
+exempt_note(){
+  if [ "$EXEMPT_N" = 0 ]; then echo "$1: env-exempt: no list ($EXEMPT_DEFAULT absent or has no names) -- every variable named after redis counts"; rm -f "$OUT/env-exempt.applied"
+  else echo "$1: env-exempt: $EXEMPT_N name(s) from $EXEMPT_FILE count for nothing: $(printf '%s' "$EXEMPT_JSON" | jq -r 'join(";")')"
+    printf '%s' "$EXEMPT_JSON" | jq -r '.[]' > "$OUT/env-exempt.applied"; fi
+}
+# _exempt_env <env JSON>: the same JSON without the exempt variables (compact). Non-JSON passes through untouched.
+_exempt_env(){ if [ "$EXEMPT_N" = 0 ]; then printf '%s' "$1"; return; fi
+  printf '%s' "$1" | jq -c --argjson ex "$EXEMPT_JSON" "$EXEMPT_JQ"' if type=="object" and (.var|type)=="object" then .var |= with_entries(select(.key|exempt|not)) else . end' 2>/dev/null || printf '%s' "$1"; }
+# _exempt_man <manifest YAML>: the same text without the lines whose key (`  NAME: value`) is exempt
+_exempt_man(){ if [ "$EXEMPT_N" = 0 ] || [ -z "$1" ]; then printf '%s' "$1"; return; fi
+  # A dropped key takes its continuation lines with it (Psych folds a long plain scalar onto deeper-indented lines:
+  # the value must not survive as a `manifest` hit). Quoted keys ("REDIS_PORT": x) are matched too. No POSIX
+  # bracket classes: the bastion's awk may be mawk 1.3.3 (review 2026-11-30, 3/4/6).
+  printf '%s\n' "$1" | awk -v ex="$(printf '%s' "$EXEMPT_JSON" | jq -r 'join(";")')" '
+    BEGIN { n=split(ex, a, ";"); for (i=1;i<=n;i++) { if (a[i] ~ /\*$/) pre[substr(a[i],1,length(a[i])-1)]=1; else ex_[a[i]]=1 }; drop=-1 }
+    { k=$0; sub(/^[ \t]*/, "", k); ind=length($0)-length(k)
+      if (drop>=0) { if (k!="" && ind>drop) next; drop=-1 }          # inside a dropped key: deeper lines go too
+      sub(/^["\047]/, "", k)
+      if (k ~ /^[A-Za-z0-9_.-]+["\047]?[ \t]*:/) { sub(/["\047]?[ \t]*:.*/, "", k); kl=tolower(k); hit=(kl in ex_)
+        if (!hit) for (p in pre) if (index(kl, p)==1) hit=1
+        if (hit) { drop=ind; next } }
+      print }'; }
+# _exempt_keys <a;b;c>: the names that are not exempt, ;-joined (merge, on an older fwd_static.tsv)
+_exempt_keys(){ if [ "$EXEMPT_N" = 0 ]; then printf '%s' "$1"; return; fi
+  printf '%s' "$1" | tr ';' '\n' | grep . | jq -R . | jq -r --argjson ex "$EXEMPT_JSON" "$EXEMPT_JQ"' select(exempt|not)' | paste -sd';' -; }
 
 # ---- genesis helpers ----
 # Optional hang-protection: only wrap genesis in `timeout` when RCD_SSH_TIMEOUT is explicitly
@@ -371,6 +431,7 @@ _scan_app_static(){
   [ -n "$e" ] && { printf '%s\t%s\n' "$ag" "$e" >> "$errf"; return 0; }      # unreadable env: recorded, NOT treated as "no static ref"
   man=$(timeout 20 cf curl "/v3/apps/$ag/manifest" 2>/dev/null); e=$(man_err "$man")   # YAML endpoint: man_err, not api_err
   [ -n "$e" ] && { printf '%s\t%s\n' "$ag" "$e" >> "$(dirname "$out")/../.man_errors"; man=""; }
+  env=$(_exempt_env "$env"); man=$(_exempt_man "$man")   # exempt names count for nothing, from here on
   local keys=""
   if printf '%s' "$env" | grep -qiE "$gpat" 2>/dev/null; then sr="env-var"
   elif printf '%s' "$man" | grep -qiE "$gpat" 2>/dev/null; then sr="manifest"
@@ -395,8 +456,15 @@ cmd_scan_apps(){
   command -v jq >/dev/null || die "jq required on the bastion"
   timeout 30 cf curl "/v3/apps?per_page=1" >/dev/null 2>&1 || die "cf not logged in / not targeted (scan-apps uses the current cf session)"
   echo "scan-apps :: forward scan (CF API, current cf target)"
+  local before="$OUT/fwd_static.before-only-static.tsv"
+  if [ -n "$ONLY_STATIC" ]; then   # preconditions BEFORE anything of the earlier scan is removed (review 2026-11-30, 1/9)
+    [ -s "$OUT/app_base.tsv" ] && [ -s "$OUT/fwd_static.tsv" ] || die "scan-apps --only-static: needs app_base.tsv and fwd_static.tsv of an earlier scan in $OUT"
+    [ -e "$OUT/fwd_static.INCOMPLETE" ] && die "scan-apps --only-static: the earlier scan was INCOMPLETE ($(cat "$OUT/fwd_static.INCOMPLETE")) -- apps whose env was unreadable have no row to redo; re-run the full scan with a role that can read env vars"
+  fi
   rm -f "$OUT/.api_errors" "$OUT/.env_errors" "$OUT/.man_errors" "$OUT/fwd_static.INCOMPLETE"
+  exempt_note scan-apps
 
+  if [ -z "$ONLY_STATIC" ]; then
   # orgs: guid -> name
   declare -A ORG_NAME
   local og on
@@ -478,6 +546,16 @@ cmd_scan_apps(){
   echo "scan-apps: $nb cf-bind app<->redis binding(s) -> $bout"
 
   api_errors_check "scan-apps (bulk lists)" || die "scan-apps aborted: the CF API rejected a list query -- apps/bindings would be incomplete"
+  else
+    # --only-static (2026-11-30): steps 1-2 are kept from the earlier scan; step 3 is redone for the apps that
+    # earlier scan found a static ref on -- the only ones an exemption can change (it removes refs, never adds).
+    # The full scan's file is kept ONCE and never overwritten; the apps to redo are the union of it and the current
+    # file, so a list that later SHRINKS (REDIS_PORT taken out) re-judges an app an earlier --only-static dropped.
+    [ -e "$before" ] || cp "$OUT/fwd_static.tsv" "$before"
+    local out="$OUT/.only-static.lst"
+    awk -F'\t' 'FNR>1 { sub(/\r$/,""); if ($1!="" && !seen[$1]++) print "x\t" $1 "\t-" }' "$before" "$OUT/fwd_static.tsv" > "$out"
+    echo "scan-apps --only-static: steps 1-2 kept; step 3 redone for the $(wc -l < "$out" | tr -d ' ') app(s) of the full scan's fwd_static.tsv (kept as $(basename "$before"))"
+  fi
 
   # STEP 3: per-app static-ref (env vars / manifest). One env + one manifest curl per app, run as a
   # bounded pool (RCD_PAR). NEEDS a cf role that can read env vars (full admin / Space Developer);
@@ -675,6 +753,7 @@ cmd_merge(){
   [ -s "$sif" ]   || miss="$miss\n  missing  $sif   -> run: scan-apps <env> --path $base"
   [ -s "$depf" ]  || miss="$miss\n  missing  $depf   -> run: list-redis <env> --path $base"
   if [ -n "$miss" ]; then printf 'ERROR: merge cannot run -- required file(s) not found:%b\n' "$miss" >&2; exit 1; fi
+  exempt_note merge   # after the preconditions: a run that stops here must not leave env-exempt.applied behind
   # BACKWARD data is OPTIONAL: an env with zero live connections (e.g. a DR env) never produces
   # 06_classified.tsv -- the truthful merge is forward-only: every pair live_connection=no,
   # source=forward. Warn instead of dying so DR envs still get a merged_report.
@@ -715,7 +794,15 @@ cmd_merge(){
     < <(awk -F'\t' 'NR>1{print $1 "\037" $2 "\037" $3 "\037" $4}' "$sif")
   [ -s "$depf" ] && while IFS=$'\t' read -r a b;       do [ "$a" = redis_deployment ] && continue; [ -n "$b" ] && DEP_OF_SI["$b"]="$a"; done < "$depf"
   [ -s "$ipsf" ] && while IFS=$'\t' read -r a b;       do [ -z "$b" ] && continue; s2=""; [ "${#a}" -ge 36 ] && s2="${a: -36}"; [ -n "$s2" ] && IP_TO_SI["$b"]="$s2"; done < "$ipsf"
-  [ -s "$statf" ] && while IFS=$'\t' read -r a b c;    do [ "$a" = app_guid ] && continue; [ -n "$a" ] && { STAT_REF["$a"]="$b"; STAT_TGT["$a"]="$c"; }; done < "$statf"
+  # env-key rows of an older fwd_static.tsv: exempt names leave the key: list; none left = no static ref at all
+  # (an env-var/manifest row cannot be re-judged from the file: scan-apps --only-static redoes those)
+  local n_extrim=0 n_exdrop=0
+  [ -s "$statf" ] && while IFS=$'\t' read -r a b c;    do [ "$a" = app_guid ] && continue; [ -n "$a" ] || continue
+    if [ "$b" = env-key ] && [ "$EXEMPT_N" != 0 ]; then local kk; kk=$(_exempt_keys "${c#key:}")
+      if [ -z "$kk" ]; then n_exdrop=$((n_exdrop+1)); continue; fi
+      [ "$kk" != "${c#key:}" ] && n_extrim=$((n_extrim+1)); c="key:$kk"; fi
+    STAT_REF["$a"]="$b"; STAT_TGT["$a"]="$c"; done < "$statf"
+  [ "$EXEMPT_N" = 0 ] || echo "merge: env-exempt: $n_exdrop app(s) lost their env-key static ref (every name exempt), $n_extrim kept it with exempt names removed from key:"
 
   # pairs from forward binds (declared cf-bind). app_guid/si are the first two (non-empty) cols,
   # so tab-collapse can't shift them -- plain read is safe here.
@@ -1116,6 +1203,7 @@ cmd_classify(){
   [ -s "$apps" ]  || die "no $apps; run resolve first"
   [ -s "$conns" ] || die "no $conns; run census first"
   command -v jq >/dev/null || die "jq required"
+  exempt_note classify
 
   # redis_ip -> redis_dep (from census connections)
   declare -A DEP_BY_IP
@@ -1200,6 +1288,8 @@ cmd_classify(){
         local ee; ee=$(api_err "${ENVDATA[$ag]}"); [ -n "$ee" ] && { ENVERR[$ag]=1; api_fail "environment app=$ag" "$ee"; }
         MANDATA[$ag]=$(timeout 20 cf curl "/v3/apps/$ag/manifest" 2>/dev/null)
         ee=$(man_err "${MANDATA[$ag]}"); [ -n "$ee" ] && MANDATA[$ag]=""   # YAML endpoint: man_err, not api_err
+        [ -n "${ENVERR[$ag]:-}" ] || ENVDATA[$ag]=$(_exempt_env "${ENVDATA[$ag]}")   # exempt names count for nothing
+        MANDATA[$ag]=$(_exempt_man "${MANDATA[$ag]}")
       fi
       in_env=""; in_man=""; in_key=""; local _keys=""
       printf '%s' "${ENVDATA[$ag]}" | grep -qiE "$pat" 2>/dev/null && in_env=1

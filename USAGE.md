@@ -70,6 +70,8 @@ automatically; never stops on a single failure.
 binding, env var, and manifest (this is the slow phase at thousands of apps; it needs a `cf` user
 that can read env vars — full admin). It prints `platform from the app's stack: N windows, N linux,
 N unknown (of N)` — `unknown` is a stack name that is neither `windows*` nor `cflinuxfs*`.
+Variable names listed in `env-exempt.txt` next to the script are ignored by the static-ref checks
+(§8); `scan-apps … --only-static` re-judges only the apps of an earlier scan after the list changed.
 `list-redis` records which Redis deployments actually exist in BOSH.
 `scan-ups` reads every **user-provided service**'s credentials and matches them against our
 Redis (IP / deployment name / instance GUID): a UPS is a frozen copy of credentials that no
@@ -135,10 +137,32 @@ service_instance_guid, platform, deployment_exists, live_connection, source`
 | `cf-bind` | Standard service binding. | Migrated by the platform. No app-team action. |
 | `static-ref: env-var` | Redis address set in the app's env vars. | Update the env var to the new details. |
 | `static-ref: manifest` | Redis address on the start command / sidecar. | Update the manifest and re-push. |
-| `static-ref: env-key` | No address, but the app has an env var **named** after redis (`REDIS_SERVICE`, `myRedisName`, `REDIS_PASSWORD` …) — it picks or configures its store by hand; `static_ref_target` lists the names (`key:…`), never the values. On a bound app this also makes it a **hazard** in the plan. | App team confirms what the variable does; a label/name selector is set to the new value before the app's wave. |
+| `static-ref: env-key` | No address, but the app has an env var **named** after redis (`REDIS_SERVICE`, `myRedisName`, `REDIS_PASSWORD` …) — it picks or configures its store by hand; `static_ref_target` lists the names (`key:…`), never the values. On a bound app this also makes it a **hazard** in the plan. Names listed in `env-exempt.txt` (below the table) do not count. | App team confirms what the variable does; a label/name selector is set to the new value before the app's wave. |
 | `unknown` | App identified, but its Redis config isn't visible to the platform (config file / config server). | App-team review. |
 | `unresolved` | Connection seen but the app couldn't be identified in that scan. | Transient — re-run the scan. |
 | `external` | A connection from outside Cloud Foundry. | Service-owner review. |
+
+**`env-exempt.txt` — names that count for nothing.** Some variables say "redis" but neither select a
+binding nor hold an address (`REDIS_CACHE_TTL`, `REDIS_CACHE_ENABLED`, `REDIS_CACHETIME_IN_MIN`,
+`REDIS_PORT`); without a list every app carrying one is a hazard. The file sits next to the script
+(override with `RCD_ENV_EXEMPT=<file>`; `RCD_ENV_EXEMPT=none` exempts nothing), one name per line,
+`#` comments, case-insensitive, an exact name or `PREFIX*`. An exempt **variable** is removed from
+the app's env and from the manifest's `env:` block (its continuation lines included) **before** any
+check, so it counts neither as a name (`env-key`) nor through the host pattern (`REDIS_PORT` →
+`env-var`) — every other `*redis*` name still counts, and so does the name written anywhere else
+in a manifest (`command: node app.js --port $REDIS_PORT` is still a `manifest` hit: a reference the
+scan cannot judge). `scan-apps`, `classify` and `merge` each print once what is exempt and leave
+the list as `env-exempt.applied` beside their artifacts. Applying a new list to an **existing**
+scan: `merge` alone fixes the `env-key` rows (exempt names leave `key:`; none left = no static
+ref); an `env-var` row cannot be re-judged from the file, so run
+`scan-apps <env> --path <dir> --only-static` first — it redoes step 3 only for the apps the full
+scan found a static ref on (hundreds, not thousands; the full scan's file is kept once as
+`fwd_static.before-only-static.tsv` and every later `--only-static` starts from it, so a list that
+shrinks is honoured too; a scan marked INCOMPLETE is refused), then `merge` again.
+`compare-reports.sh old.csv new.csv` → `hazards-cleared.csv` lists exactly the apps the list
+removed from the hazard set. `REDIS_PORT` is in the shipped list on the assumption that the Valkey
+plan listens on the same port and protocol as the Redis it replaces; remove the line if a plan is
+TLS-only or on another port.
 
 **The hazard filter — check this first:** rows with `method = cf-bind` **and** `static_ref`
 not empty are bound apps that *also* hardcode the address. The binding migrates, the
