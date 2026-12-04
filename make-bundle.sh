@@ -2,11 +2,12 @@
 # make-bundle.sh -- assemble the client-facing SCAN bundle: the files the operators need to run the
 # discovery scan, nothing else (no tests, no fixtures, no git). Re-run after every change to the
 # scripts; the client never pulls this repository.
-#     bash make-bundle.sh [--out <dir>]        # default: ../bundles  ->  <dir>/redis-scan/  +  <dir>/redis-scan.tgz
+#     bash make-bundle.sh [--out <dir>]        # default: ./bundles under the CURRENT directory  ->  <dir>/redis-scan/  +  <dir>/redis-scan.tgz
 # The bundle carries a VERSION file (commit, date, sha256 per file) so a bundle on a bastion can be
 # matched to a commit. Refuses a dirty worktree (the VERSION would lie) unless FORCE=1.
 set -euo pipefail
-HERE="$(cd "$(dirname "$0")" && pwd)"; OUT="$HERE/../bundles"
+sha(){ if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1"; else sha256sum "$1"; fi | cut -c1-16; }
+HERE="$(cd "$(dirname "$0")" && pwd)"; OUT="$PWD/bundles"
 while [ $# -gt 0 ]; do case "$1" in --out) OUT="$2"; shift 2;; *) echo "usage: make-bundle.sh [--out <dir>]" >&2; exit 2;; esac; done
 NAME=redis-scan
 FILES=(redis-consumer-discovery.sh env-exempt.txt windows-wsweep.ps1 owners.sh compare-reports.sh USAGE.md)
@@ -21,6 +22,6 @@ cp "${FILES[@]}" "$D/"; chmod 644 "$D"/*; chmod 755 "$D"/*.sh
 commit=$(git rev-parse --short HEAD); when=$(git log -1 --format=%cd --date=short)
 { echo "bundle: $NAME"; echo "built: $(date -u +%Y-%m-%dT%H:%MZ) from redis-consumer-discovery commit $commit ($when)"
   echo "start here: USAGE.md"; echo; echo "files (sha256):"
-  (cd "$D" && for f in "${FILES[@]}"; do printf '  %s  %s\n' "$(shasum -a 256 "$f" | cut -c1-16)" "$f"; done); } > "$D/VERSION"
+  (cd "$D" && for f in "${FILES[@]}"; do printf '  %s  %s\n' "$(sha "$f")" "$f"; done); } > "$D/VERSION"
 tar -C "$OUT" -czf "$OUT/$NAME.tgz" "$NAME"
 echo "wrote $D/ and $OUT/$NAME.tgz ($(du -h "$OUT/$NAME.tgz" | cut -f1)) -- commit $commit"; cat "$D/VERSION"
