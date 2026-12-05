@@ -8,5 +8,12 @@
 set -u
 [ "${1:-}" = curl ] || exit 0
 p="${2:-}"; b="$CFSTUB_DIR/$(printf '%s' "$p" | sed 's/[^A-Za-z0-9]/_/g')"
-for f in "$b.json" "$b.yml"; do [ -e "$f" ] && { cat "$f"; exit 0; }; done
-printf '{"pagination":{"total_results":0,"next":null},"resources":[]}\n'
+# --output FILE: the body goes to the file, like the real CLI. Without it, a body holding {{ makes the real CLI (8.14)
+# panic in its translation templates and print NOTHING on stdout -- the stub does the same (NP 2026-12-05).
+outf=""; shift 2; while [ $# -gt 0 ]; do case "$1" in --output) outf="$2"; shift 2;; *) shift;; esac; done
+for f in "$b.json" "$b.yml"; do [ -e "$f" ] || continue
+  if [ -n "$outf" ]; then cat "$f" > "$outf"; exit 0; fi
+  if grep -q '{{' "$f"; then echo 'Something unexpected happened. This is a bug in cf. template: Display Text:1: function "X" not defined' >&2; exit 1; fi
+  cat "$f"; exit 0; done
+body='{"pagination":{"total_results":0,"next":null},"resources":[]}'
+if [ -n "$outf" ]; then printf '%s\n' "$body" > "$outf"; else printf '%s\n' "$body"; fi

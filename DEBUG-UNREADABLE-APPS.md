@@ -32,15 +32,20 @@ cf curl /v3/apps/$G | jq '{name, state, created_at, updated_at, lifecycle: .life
 
 ## 3. How long the two reads take, and how big they are
 
-The scan gives each read 20 seconds, twice.
+The scan gives each read 20 seconds, twice. Read with `--output`: the CLI then writes the raw body to
+the file. Without it, `cf curl` prints the body through its translation templates and **panics on any
+value containing `{{…}}`** ("This is a bug in cf … function "X" not defined"), printing nothing. That
+was the cause on NP (2026-12-05); scans built from the bundle of 2026-12-05 (VERSION commit after `dbc6463`) read this way themselves.
 
 ```bash
-time cf curl /v3/apps/$G/environment_variables | wc -c
-time cf curl /v3/apps/$G/manifest | wc -c
+time cf curl /v3/apps/$G/environment_variables --output /tmp/env-$G.json; wc -c /tmp/env-$G.json
+time cf curl /v3/apps/$G/manifest --output /tmp/man-$G.yml; wc -c /tmp/man-$G.yml
+grep -c '{{' /tmp/env-$G.json /tmp/man-$G.yml           # non-zero = the CLI panic was the reason
 ```
 
 | result | meaning | next |
 |---|---|---|
+| `grep -c '{{'` is non-zero | the old scan hit the CLI panic, not the API | a scan from the new bundle, or `--retry-errors` with it |
 | both answer within a few seconds | the API was slow at scan time only | `scan-apps … --retry-errors` again |
 | the environment answers after more than 20 s, with a large byte count | a very large environment, the scan's timeout is too short for it | step 4, then send the time and the byte count |
 | the environment answers after more than 20 s, small | Cloud Controller is slow on this app's record | step 4, then send the time; the platform team looks at the CC logs for this guid |
@@ -51,11 +56,10 @@ time cf curl /v3/apps/$G/manifest | wc -c
 Only needed when step 3 answered. This is what the scan would have done.
 
 ```bash
-cf curl /v3/apps/$G/environment_variables > /tmp/env-$G.json
 jq -r '.var | keys[]' /tmp/env-$G.json | grep -iE 'redis|valkey'                               # variables NAMED after redis
 grep -oiE '(redis|valkey)s?://[^"]*|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:6379' /tmp/env-$G.json | head # addresses
-cf curl /v3/apps/$G/manifest | grep -iE 'redis|valkey'
-rm -f /tmp/env-$G.json
+grep -iE 'redis|valkey' /tmp/man-$G.yml
+rm -f /tmp/env-$G.json /tmp/man-$G.yml
 ```
 
 | result | meaning |

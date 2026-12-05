@@ -165,7 +165,10 @@ a few apps, twice) does not need the whole step again. `scan-apps <env> --path <
 redoes step 3 only for the apps in `.env_errors` and `.man_errors`; `fwd_static.tsv` keeps the rows of
 every other app and gets the new ones. An app deleted since the scan is reported as gone and dropped,
 not counted as unreadable. The marker goes away when nothing is left unreadable; the earlier error
-lists are kept as `.env_errors.before-retry` / `.man_errors.before-retry`. If the same apps fail again
+lists are kept as `.env_errors.before-retry` / `.man_errors.before-retry`. One known cause that looked
+like a timeout: an environment value containing `{{…}}` makes the `cf` CLI itself panic when it prints
+the body (its translation templates); since this build the per-app reads go through `cf curl --output`,
+which never prints the body, so those apps read fine. If the same apps fail again
 the API is overloaded: a smaller `RCD_PAR` and another `--retry-errors`. When every app fails the same
 way, it is the role, not the API: log in as an admin and run the full `scan-apps`.
 `compare-reports.sh old.csv new.csv` → `hazards-cleared.csv` lists exactly the apps the list

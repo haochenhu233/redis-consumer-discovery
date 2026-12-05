@@ -72,4 +72,16 @@ echo "== R4: preconditions"
 mkdir -p "$W/c"; PATH="$HERE:$PATH" bash "$T" scan-apps sbx --path "$W/c" --retry-errors > "$W/r4.log" 2>&1; rc=$?
 check "R4 no earlier scan -> refused, nothing written" "[ $rc = 1 ] && grep -q 'needs app_base.tsv' $W/r4.log && [ ! -e $W/c/forward/fwd_static.tsv ]"
 
+echo "== R5: a value holding {{...}} crashes the real CLI's stdout path; the scan reads through --output and survives it"
+mkdir -p "$W/d"; export CFSTUB_DIR="$W/stubd"; mkdir -p "$CFSTUB_DIR"; cp "$W/stub"/_v3_organizations* "$W/stub"/_v3_spaces* "$W/stub"/_v3_service_* "$CFSTUB_DIR/"
+printf '{"pagination":{"total_results":2,"next":null},"resources":[{"guid":"t-tpl","name":"t-tpl-app","relationships":{"space":{"data":{"guid":"sp-1"}}},"lifecycle":{"type":"buildpack","data":{"buildpacks":[],"stack":"cflinuxfs4"}}},{"guid":"t-plain","name":"t-plain-app","relationships":{"space":{"data":{"guid":"sp-1"}}},"lifecycle":{"type":"buildpack","data":{"buildpacks":[],"stack":"cflinuxfs4"}}}]}\n' > "$CFSTUB_DIR/_v3_apps_per_page_200.json"
+printf '{"pagination":{"total_results":2,"next":null},"resources":[]}\n' > "$CFSTUB_DIR/_v3_apps_per_page_1.json"
+ev t-tpl '{"var":{"BANNER":"{{ANYINDUSTRY}} welcome","REDIS_HOST":"10.9.9.9"}}'; man t-tpl
+ev t-plain '{"var":{"PLAIN":"1"}}'; printf -- '---\napplications:\n- name: t-plain-app\n  env:\n    GREETING: "{{NAME}}"\n' > "$CFSTUB_DIR/_v3_apps_t_plain_manifest.yml"
+printf 'redis_deployment\tservice_instance_guid\n' > "$W/d/forward/redis_deployments.tsv" 2>/dev/null || { mkdir -p "$W/d/forward"; printf 'redis_deployment\tservice_instance_guid\n' > "$W/d/forward/redis_deployments.tsv"; }
+stdout_panics=$(PATH="$HERE:$PATH" cf curl /v3/apps/t-tpl/environment_variables 2>&1 >/dev/null | grep -c 'bug in cf')
+PATH="$HERE:$PATH" bash "$T" scan-apps sbx --path "$W/d" > "$W/scan5.log" 2>&1; rc=$?
+check "R5 the stub panics on stdout for that body ($stdout_panics); the scan exits 0, no INCOMPLETE, t-tpl's REDIS_HOST found, t-plain's manifest read" \
+  "[ $stdout_panics = 1 ] && [ $rc = 0 ] && [ ! -e $W/d/forward/fwd_static.INCOMPLETE ] && [ ! -s $W/d/forward/.env_errors ] && [ ! -s $W/d/forward/.man_errors ] && [ \"\$(srow $W/d/forward/fwd_static.tsv t-tpl)\" = 'env-var|10.9.9.9' ] && [ \$(rows $W/d/forward/fwd_static.tsv) = 1 ]"
+
 echo; echo "case-retry: $fails failure(s)"; [ "$fails" = 0 ]

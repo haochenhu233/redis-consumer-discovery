@@ -201,6 +201,9 @@ api_err(){ local j="$1"
   [ -z "$j" ] && { echo "empty response (timeout / not logged in?)"; return; }
   printf '%s' "$j" | jq -e . >/dev/null 2>&1 || { echo "non-JSON response"; return; }
   printf '%s' "$j" | jq -r 'if type=="object" and has("errors") then [.errors[] | "\(.title // "error"): \(.detail // "")"] | join("; ") else empty end' 2>/dev/null; }
+# cf_raw <path> <tmpfile>: one GET whose body is written by the CLI itself to <tmpfile> (--output) and printed from there;
+#   nothing of the body goes through the CLI's stdout templating. An empty/absent file = empty response (timeout, panic).
+cf_raw(){ rm -f "$2"; timeout 20 cf curl "$1" --output "$2" >/dev/null 2>&1; [ -s "$2" ] && cat "$2"; }
 # man_err <body>: like api_err, for /v3/apps/:guid/manifest ONLY -- that endpoint answers YAML on success
 # (api_err would score every manifest "non-JSON response": 2026-10-24, every manifest of a 5.5k-app scan).
 # Errors still come back as JSON (404/403), so: empty -> error; JSON -> its errors, or "not a manifest";
@@ -429,10 +432,14 @@ _scan_app_static(){
   local gpat='(redis|valkey)s?://|(REDIS|VALKEY)[_A-Z0-9]*(HOST|HOSTNAME|URL|URI|ADDR|ENDPOINT|SERVER|NODE|PORT)'
   local env man sr="" tgt=""
   local e errf; errf="$(dirname "$out")/../.env_errors"
-  env=$(timeout 20 cf curl "/v3/apps/$ag/environment_variables" 2>/dev/null); e=$(api_err "$env")
-  [ -n "$e" ] && { sleep 1; env=$(timeout 20 cf curl "/v3/apps/$ag/environment_variables" 2>/dev/null); e=$(api_err "$env"); }   # one retry
+  # Both per-app bodies hold USER content. Read them with `cf curl --output FILE`: on stdout the CLI runs the body through
+  # its translation templates and PANICS on a value containing {{...}} ("function X not defined", cf 8.14; NP 2026-12-05,
+  # two apps "empty response" on every scan). --output writes the raw body and skips that path.
+  env=$(cf_raw "/v3/apps/$ag/environment_variables" "$out.env"); e=$(api_err "$env")
+  [ -n "$e" ] && { sleep 1; env=$(cf_raw "/v3/apps/$ag/environment_variables" "$out.env"); e=$(api_err "$env"); }   # one retry
+  rm -f "$out.env"
   [ -n "$e" ] && { printf '%s\t%s\n' "$ag" "$e" >> "$errf"; return 0; }      # unreadable env: recorded, NOT treated as "no static ref"
-  man=$(timeout 20 cf curl "/v3/apps/$ag/manifest" 2>/dev/null); e=$(man_err "$man")   # YAML endpoint: man_err, not api_err
+  man=$(cf_raw "/v3/apps/$ag/manifest" "$out.man"); e=$(man_err "$man"); rm -f "$out.man"   # YAML endpoint: man_err, not api_err
   [ -n "$e" ] && { printf '%s\t%s\n' "$ag" "$e" >> "$(dirname "$out")/../.man_errors"; man=""; }
   env=$(_exempt_env "$env"); man=$(_exempt_man "$man")   # exempt names count for nothing, from here on
   local keys=""
