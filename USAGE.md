@@ -159,6 +159,15 @@ ref); an `env-var` row cannot be re-judged from the file, so run
 scan found a static ref on (hundreds, not thousands; the full scan's file is kept once as
 `fwd_static.before-only-static.tsv` and every later `--only-static` starts from it, so a list that
 shrinks is honoured too; a scan marked INCOMPLETE is refused), then `merge` again.
+
+**A scan marked INCOMPLETE** (`environment UNREADABLE for N of M app(s)`: the CF API answered nothing for
+a few apps, twice) does not need the whole step again. `scan-apps <env> --path <dir> --retry-errors`
+redoes step 3 only for the apps in `.env_errors` and `.man_errors`; `fwd_static.tsv` keeps the rows of
+every other app and gets the new ones. An app deleted since the scan is reported as gone and dropped,
+not counted as unreadable. The marker goes away when nothing is left unreadable; the earlier error
+lists are kept as `.env_errors.before-retry` / `.man_errors.before-retry`. If the same apps fail again
+the API is overloaded: a smaller `RCD_PAR` and another `--retry-errors`. When every app fails the same
+way, it is the role, not the API: log in as an admin and run the full `scan-apps`.
 `compare-reports.sh old.csv new.csv` → `hazards-cleared.csv` lists exactly the apps the list
 removed from the hazard set. `REDIS_PORT` is in the shipped list on the assumption that the Valkey
 plan listens on the same port and protocol as the Redis it replaces; remove the line if a plan is

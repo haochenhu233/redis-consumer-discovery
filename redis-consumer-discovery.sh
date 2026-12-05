@@ -28,8 +28,8 @@ set -uo pipefail
 # orchestrator (on bastion):  <subcommand> <env> [output-dir] [--redis d] [--cell i]
 # worker (scp'd to a host, no <env>):  _worker-census | _worker-sweep
 SUB="${1:-}"; shift || true
-[ -z "$SUB" ] && { echo "usage: $(basename "$0") <subcommand> <env> [--path <dir>] [--redis <dep>] [--cell <group/idx>] [scan-apps: --only-static]"; exit 1; }
-ENV=""; OUT="."; REDIS_DEP=""; CELL_INSTANCE="diego-cell/0"; SELF=""; PATH_BASE=""; ONLY_STATIC=""
+[ -z "$SUB" ] && { echo "usage: $(basename "$0") <subcommand> <env> [--path <dir>] [--redis <dep>] [--cell <group/idx>] [scan-apps: --only-static | --retry-errors]"; exit 1; }
+ENV=""; OUT="."; REDIS_DEP=""; CELL_INSTANCE="diego-cell/0"; SELF=""; PATH_BASE=""; ONLY_STATIC=""; RETRY_ERRORS=""
 # Directory layout under the BASE path (--path, or a positional dir, else the current dir):
 #   <base>/backward/   -- run / reclassify / census / sweep / resolve / classify / report / ...
 #   <base>/forward/    -- scan-apps / list-redis / ghosts
@@ -47,10 +47,13 @@ case "$SUB" in
         --redis) REDIS_DEP="${2:-}"; shift 2 ;;
         --cell)  CELL_INSTANCE="${2:-}"; shift 2 ;;
         --only-static) ONLY_STATIC=1; shift ;;      # scan-apps: redo step 3 for the apps already in fwd_static.tsv only
+        --retry-errors) RETRY_ERRORS=1; shift ;;    # scan-apps: redo step 3 for the apps whose env/manifest read failed
         *) echo "ERROR: unknown arg '$1'"; exit 1 ;;
       esac
     done
     [ -n "$ONLY_STATIC" ] && [ "$SUB" != scan-apps ] && { echo "ERROR: --only-static is a scan-apps option (got: $SUB)"; exit 1; }
+    [ -n "$RETRY_ERRORS" ] && [ "$SUB" != scan-apps ] && { echo "ERROR: --retry-errors is a scan-apps option (got: $SUB)"; exit 1; }
+    [ -n "$RETRY_ERRORS" ] && [ -n "$ONLY_STATIC" ] && { echo "ERROR: --retry-errors and --only-static are two different re-runs of step 3; one at a time"; exit 1; }
     PATH_BASE="${PATH_BASE:-.}"
     mkdir -p "$PATH_BASE" 2>/dev/null || { echo "ERROR: cannot create path '$PATH_BASE'"; exit 1; }
     case "$SUB" in
@@ -461,10 +464,27 @@ cmd_scan_apps(){
     [ -s "$OUT/app_base.tsv" ] && [ -s "$OUT/fwd_static.tsv" ] || die "scan-apps --only-static: needs app_base.tsv and fwd_static.tsv of an earlier scan in $OUT"
     [ -e "$OUT/fwd_static.INCOMPLETE" ] && die "scan-apps --only-static: the earlier scan was INCOMPLETE ($(cat "$OUT/fwd_static.INCOMPLETE")) -- apps whose env was unreadable have no row to redo; re-run the full scan with a role that can read env vars"
   fi
+  # --retry-errors (2026-12-05): a scan of 5.5k apps lost 2 to API timeouts and the only cure was the whole 20-minute
+  #   step again. This redoes step 3 for the apps in .env_errors / .man_errors only, and fwd_static.tsv becomes the old
+  #   rows of every other app + the new rows. Preconditions and the retry list come BEFORE the markers are removed.
+  local retry="$OUT/.retry.lst" prevstat="$OUT/.fwd_static.prev" gone="$OUT/.env_gone"
+  if [ -n "$RETRY_ERRORS" ]; then
+    [ -s "$OUT/app_base.tsv" ] && [ -s "$OUT/fwd_static.tsv" ] || die "scan-apps --retry-errors: needs app_base.tsv and fwd_static.tsv of an earlier scan in $OUT"
+    { [ -s "$OUT/.env_errors" ] || [ -s "$OUT/.man_errors" ]; } || { [ -e "$OUT/fwd_static.INCOMPLETE" ] && die "scan-apps --retry-errors: fwd_static.INCOMPLETE is there but no .env_errors list -- run the full scan-apps"
+      echo "scan-apps --retry-errors: nothing to retry (no .env_errors / .man_errors from the earlier scan)"; return 0; }
+    # the apps to redo: every guid of both lists that app_base still knows (deleted since the scan = gone, rows dropped)
+    cat "$OUT/.env_errors" "$OUT/.man_errors" 2>/dev/null | tr -d '\r' | cut -f1 | grep . | LC_ALL=C sort -u > "$retry.all"
+    awk -F'\t' 'FILENAME==ARGV[1] { if (FNR>1) known[$2]=1; next } ($1 in known) { print "x\t" $1 "\t-" }' "$OUT/app_base.tsv" "$retry.all" > "$retry"
+    awk -F'\t' 'FILENAME==ARGV[1] { if (FNR>1) known[$2]=1; next } !($1 in known) { print $1 "\tnot in app_base.tsv (deleted since the scan)" }' "$OUT/app_base.tsv" "$retry.all" > "$gone"
+    cp "$OUT/fwd_static.tsv" "$prevstat"
+    [ -s "$OUT/.env_errors" ] && mv "$OUT/.env_errors" "$OUT/.env_errors.before-retry"; [ -s "$OUT/.man_errors" ] && mv "$OUT/.man_errors" "$OUT/.man_errors.before-retry"
+    echo "scan-apps --retry-errors: steps 1-2 kept; step 3 redone for the $(grep -c . "$retry") app(s) whose env/manifest read failed ($(grep -c . "$gone") gone since the scan); the earlier lists are kept as .env_errors.before-retry / .man_errors.before-retry"
+  fi
   rm -f "$OUT/.api_errors" "$OUT/.env_errors" "$OUT/.man_errors" "$OUT/fwd_static.INCOMPLETE"
   exempt_note scan-apps
 
-  if [ -z "$ONLY_STATIC" ]; then
+  if [ -n "$RETRY_ERRORS" ]; then local out="$retry"
+  elif [ -z "$ONLY_STATIC" ]; then
   # orgs: guid -> name
   declare -A ORG_NAME
   local og on
@@ -571,16 +591,33 @@ cmd_scan_apps(){
     _scan_app_static "$sag" "$sdir/$sag.tsv" &
   done < "$out"
   wait
-  local sout="$OUT/fwd_static.tsv"
-  printf 'app_guid\tstatic_ref\tstatic_ref_target\n' > "$sout"
-  cat "$sdir"/*.tsv 2>/dev/null >> "$sout"
+  local sout="$OUT/fwd_static.tsv" tot="$i"
+  if [ -n "$RETRY_ERRORS" ]; then
+    # an app the retry found deleted is gone, not unreadable: out of the error list, its old rows dropped with the others
+    local ngone_now=0
+    if [ -s "$OUT/.env_errors" ] && grep -q 'CF-ResourceNotFound' "$OUT/.env_errors"; then
+      ngone_now=$(grep -c 'CF-ResourceNotFound' "$OUT/.env_errors"); grep 'CF-ResourceNotFound' "$OUT/.env_errors" >> "$gone"
+      grep -v 'CF-ResourceNotFound' "$OUT/.env_errors" > "$OUT/.env_errors.keep" || true; mv "$OUT/.env_errors.keep" "$OUT/.env_errors"; fi
+    # old rows of every app NOT retried and not gone + the new rows; temp file, then one move. The group must end in
+    # success even when no retried app has a reference (cat of no file exits 1; the move would be skipped and the old file kept)
+    { printf 'app_guid\tstatic_ref\tstatic_ref_target\n'
+      awk -F'\t' 'FILENAME==ARGV[1] { r[$1]=1; next } FNR>1 && !($1 in r)' "$retry.all" "$prevstat"
+      cat "$sdir"/*.tsv 2>/dev/null; true; } > "$sout.tmp" && mv "$sout.tmp" "$sout"
+    tot=$(($(wc -l < "$OUT/app_base.tsv") - 1)); local ngone nstill=0; ngone=$(grep -c . "$gone" || true)
+    [ -s "$OUT/.env_errors" ] && nstill=$(wc -l < "$OUT/.env_errors" | tr -d ' ')
+    echo "scan-apps --retry-errors: $i app(s) retried, $ngone gone since the scan (rows dropped; list: $(basename "$gone")), $(( i - nstill - ngone_now )) read now, $nstill still unreadable"
+    rm -f "$retry" "$retry.all" "$prevstat"
+  else
+    printf 'app_guid\tstatic_ref\tstatic_ref_target\n' > "$sout"
+    cat "$sdir"/*.tsv 2>/dev/null >> "$sout"
+  fi
   local nstat; nstat=$(($(wc -l < "$sout") - 1))
   echo "scan-apps: checked $i app(s) for static refs (par=$par), $nstat with a static redis ref -> $sout"
   local nenv=0 nman=0; [ -s "$OUT/.env_errors" ] && nenv=$(wc -l < "$OUT/.env_errors" | tr -d ' '); [ -s "$OUT/.man_errors" ] && nman=$(wc -l < "$OUT/.man_errors" | tr -d ' ')
-  [ "$nman" -gt 0 ] && echo "scan-apps: note -- manifest unreadable for $nman app(s) (env was read; static-ref from env still valid)"
+  [ "$nman" -gt 0 ] && echo "scan-apps: note -- manifest unreadable for $nman app(s) (env was read; static-ref from env still valid)${RETRY_ERRORS:+ -- scan-apps --retry-errors again later}"
   if [ "$nenv" -gt 0 ]; then
-    printf '%s app(s) of %s: environment unreadable\t%s\n' "$nenv" "$i" "$(cut -f2 "$OUT/.env_errors" | sort | uniq -c | sort -rn | head -1 | sed 's/^ *//')" > "$OUT/fwd_static.INCOMPLETE"
-    echo "!! scan-apps: environment UNREADABLE for $nenv of $i app(s) -- static_ref results are INCOMPLETE" >&2
+    printf '%s app(s) of %s: environment unreadable\t%s\n' "$nenv" "$tot" "$(cut -f2 "$OUT/.env_errors" | sort | uniq -c | sort -rn | head -1 | sed 's/^ *//')" > "$OUT/fwd_static.INCOMPLETE"
+    echo "!! scan-apps: environment UNREADABLE for $nenv of $tot app(s) -- static_ref results are INCOMPLETE${RETRY_ERRORS:+ (scan-apps --retry-errors again, or a smaller RCD_PAR)}" >&2
     echo "   most common reason: $(cut -f2 "$OUT/.env_errors" | sort | uniq -c | sort -rn | head -1 | sed 's/^ *//')" >&2
     echo "   (reading env vars needs cloud_controller.admin or Space Developer; admin_read_only is denied)" >&2
     exit 3
